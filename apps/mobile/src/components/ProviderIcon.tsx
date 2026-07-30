@@ -23,6 +23,19 @@ export function ProviderIcon(props: ProviderIconProps) {
     );
   }
 
+  if (props.provider === "devin") {
+    return (
+      <Svg width={size} height={size} viewBox="0 0 24 24">
+        <Path
+          fill={isDarkMode ? "#e5e5e5" : "#171717"}
+          fillRule="evenodd"
+          d="M3 2h8.5C17.85 2 22 6.2 22 12s-4.15 10-10.5 10H3V2Zm5 5v10h3.3c3.4 0 5.7-1.96 5.7-5s-2.3-5-5.7-5H8Z"
+          clipRule="evenodd"
+        />
+      </Svg>
+    );
+  }
+
   if (props.provider === "grok") {
     const fill = isDarkMode ? "#F5F5F5" : "#0F0F0F";
     return (

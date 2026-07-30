@@ -23,6 +23,12 @@ export function formatProviderSkillDisplayName(
   return titleCaseWords(skill.name);
 }
 
+export function formatProviderSkillInvocation(
+  skill: Pick<ServerProviderSkill, "invocation" | "name">,
+): string {
+  return `${skill.invocation === "slash" ? "/" : "$"}${skill.name}`;
+}
+
 export function formatProviderSkillInstallSource(
   skill: Pick<ServerProviderSkill, "path" | "scope">,
 ): string | null {

@@ -91,6 +91,7 @@ export const ServerProviderSkill = Schema.Struct({
   path: TrimmedNonEmptyString,
   scope: Schema.optional(TrimmedNonEmptyString),
   enabled: Schema.Boolean,
+  invocation: Schema.optional(Schema.Literals(["dollar", "slash"])),
   displayName: Schema.optional(TrimmedNonEmptyString),
   shortDescription: Schema.optional(TrimmedNonEmptyString),
 });

@@ -338,6 +338,7 @@ describe("resolveDefaultProviderModelSelection", () => {
   it.each([
     ["codex", "codex", "gpt-5.6"],
     ["claudeAgent", "claudeAgent", "claude-fable-5"],
+    ["devin", "devin", "swe-1-7-medium"],
     ["cursor", "cursor", "composer-2"],
   ])("uses the only available %s instance", (driver, instanceId, modelSlug) => {
     const providers = [

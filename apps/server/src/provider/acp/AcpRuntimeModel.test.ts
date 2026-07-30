@@ -321,6 +321,7 @@ describe("AcpRuntimeModel", () => {
     expect(contentResult.events).toEqual([
       {
         _tag: "ContentDelta",
+        streamKind: "assistant_text",
         text: "hello from acp",
         rawPayload: {
           sessionId: "session-1",
@@ -331,6 +332,52 @@ describe("AcpRuntimeModel", () => {
               text: "hello from acp",
             },
           },
+        },
+      },
+    ]);
+  });
+
+  it("projects ACP thought chunks and Devin token metadata", () => {
+    const thoughtResult = parseSessionUpdateEvent({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "agent_thought_chunk",
+        content: {
+          type: "text",
+          text: "checking the repository",
+        },
+      },
+    } satisfies EffectAcpSchema.SessionNotification);
+
+    expect(thoughtResult.events).toMatchObject([
+      {
+        _tag: "ContentDelta",
+        streamKind: "reasoning_text",
+        text: "checking the repository",
+      },
+    ]);
+
+    const usageResult = parseSessionUpdateEvent({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "usage_update",
+        used: 20_771,
+        size: 262_000,
+        _meta: {
+          "cognition.ai/inputTokens": 20_727,
+          "cognition.ai/outputTokens": 44,
+        },
+      },
+    } satisfies EffectAcpSchema.SessionNotification);
+
+    expect(usageResult.events).toMatchObject([
+      {
+        _tag: "TokenUsageUpdated",
+        usage: {
+          usedTokens: 20_771,
+          maxTokens: 262_000,
+          inputTokens: 20_727,
+          outputTokens: 44,
         },
       },
     ]);

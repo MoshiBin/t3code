@@ -503,6 +503,20 @@ export const ClaudeAI: Icon = ({ className, ...props }) => (
   </svg>
 );
 
+export const DevinIcon: Icon = ({ className, ...props }) => (
+  <svg
+    {...props}
+    viewBox="0 0 24 24"
+    className={cn("fill-[#26251E] dark:fill-[#EDECEC]", className)}
+  >
+    <path
+      fillRule="evenodd"
+      d="M3 2h8.5C17.85 2 22 6.2 22 12s-4.15 10-10.5 10H3V2Zm5 5v10h3.3c3.4 0 5.7-1.96 5.7-5s-2.3-5-5.7-5H8Z"
+      clipRule="evenodd"
+    />
+  </svg>
+);
+
 export const Gemini: Icon = (props) => (
   <svg {...props} viewBox="0 0 296 298" fill="none">
     <mask

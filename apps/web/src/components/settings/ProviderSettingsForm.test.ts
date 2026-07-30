@@ -22,6 +22,13 @@ describe("ProviderSettingsForm helpers", () => {
     ]);
   });
 
+  it("registers Devin with its binary-path setting", () => {
+    const devin = DRIVER_OPTION_BY_VALUE[ProviderDriverKind.make("devin")];
+
+    expect(devin?.label).toBe("Devin");
+    expect(deriveProviderSettingsFields(devin!).map((field) => field.key)).toEqual(["binaryPath"]);
+  });
+
   it("sources labels and descriptions from schema annotations", () => {
     const opencode = DRIVER_OPTION_BY_VALUE[ProviderDriverKind.make("opencode")];
     expect(opencode).toBeDefined();

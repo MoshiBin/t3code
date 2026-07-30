@@ -35,6 +35,12 @@ export const PROVIDER_OPTIONS: Array<{
   { value: ProviderDriverKind.make("codex"), label: "Codex", available: true },
   { value: ProviderDriverKind.make("claudeAgent"), label: "Claude", available: true },
   {
+    value: ProviderDriverKind.make("devin"),
+    label: "Devin",
+    available: true,
+    pickerSidebarBadge: "new",
+  },
+  {
     value: ProviderDriverKind.make("opencode"),
     label: "OpenCode",
     available: true,
@@ -474,9 +480,6 @@ function parseUserInputQuestions(
           };
         })
         .filter((option): option is UserInputQuestion["options"][number] => option !== null);
-      if (options.length === 0) {
-        return null;
-      }
       return {
         id: question.id,
         header: question.header,

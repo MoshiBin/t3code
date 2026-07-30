@@ -2,6 +2,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
 
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -18,11 +19,19 @@ const emitInterleavedAssistantToolCalls =
   process.env.T3_ACP_EMIT_INTERLEAVED_ASSISTANT_TOOL_CALLS === "1";
 const emitGenericToolPlaceholders = process.env.T3_ACP_EMIT_GENERIC_TOOL_PLACEHOLDERS === "1";
 const emitAskQuestion = process.env.T3_ACP_EMIT_ASK_QUESTION === "1";
+const emitElicitation = process.env.T3_ACP_EMIT_ELICITATION === "1";
+const emitDevinUpdates = process.env.T3_ACP_EMIT_DEVIN_UPDATES === "1";
+const useDevinModes = process.env.T3_ACP_USE_DEVIN_MODES === "1";
+const useOnlyDevinBypassMode = process.env.T3_ACP_DEVIN_ONLY_BYPASS_MODE === "1";
+const emitStartupPermission = process.env.T3_ACP_EMIT_STARTUP_PERMISSION === "1";
+const emitStartupElicitation = process.env.T3_ACP_EMIT_STARTUP_ELICITATION === "1";
+const settleHangingPromptOnCancel = process.env.T3_ACP_SETTLE_HANGING_PROMPT_ON_CANCEL === "1";
 const emitXAiAskUserQuestion = process.env.T3_ACP_EMIT_XAI_ASK_USER_QUESTION === "1";
 const emitXAiPromptCompleteThenHang = process.env.T3_ACP_EMIT_XAI_PROMPT_COMPLETE_THEN_HANG === "1";
 const emitForeignSessionUpdates = process.env.T3_ACP_EMIT_FOREIGN_SESSION_UPDATES === "1";
 const hangPromptForever = process.env.T3_ACP_HANG_PROMPT_FOREVER === "1";
 const hangFirstPromptForever = process.env.T3_ACP_HANG_FIRST_PROMPT_FOREVER === "1";
+const emitPromptReadyBeforeHang = process.env.T3_ACP_EMIT_PROMPT_READY_BEFORE_HANG === "1";
 const emitLateUpdateAfterCancel = process.env.T3_ACP_EMIT_LATE_UPDATE_AFTER_CANCEL === "1";
 const omitXAiPromptCompleteStopReason =
   process.env.T3_ACP_OMIT_XAI_PROMPT_COMPLETE_STOP_REASON === "1";
@@ -47,8 +56,8 @@ const permissionOptionIds = {
 };
 const sessionId = "mock-session-1";
 
-let currentModeId = "ask";
-let currentModelId = "default";
+let currentModeId = useDevinModes ? "accept-edits" : "ask";
+let currentModelId = useDevinModes ? "swe-1-6" : "default";
 let parameterizedModelPicker = false;
 let currentReasoning = "medium";
 let currentContext = "272k";
@@ -56,6 +65,7 @@ let currentFast = false;
 let promptCount = 0;
 let overlappingFirstPromptId: string | undefined;
 const cancelledSessions = new Set<string>();
+const hangingPromptCancellations = new Map<string, Deferred.Deferred<void>>();
 
 function promptIdFromRequestMeta(
   request: Pick<AcpSchema.PromptRequest, "_meta">,
@@ -207,6 +217,34 @@ function configOptions(): ReadonlyArray<AcpSchema.SessionConfigOption> {
     }
   }
 
+  if (useDevinModes) {
+    return [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select" as const,
+        currentValue: currentModelId,
+        options: [
+          { value: "swe-1-7-medium", name: "SWE-1.7 Medium" },
+          { value: "swe-1-6", name: "SWE-1.6" },
+        ],
+      },
+      {
+        id: "mode",
+        name: "Mode",
+        category: "mode",
+        type: "select" as const,
+        currentValue: currentModeId,
+        options: availableModes.map((mode) => ({
+          value: mode.id,
+          name: mode.name,
+          ...(mode.description ? { description: mode.description } : {}),
+        })),
+      },
+    ];
+  }
+
   return [
     {
       id: "model",
@@ -253,23 +291,33 @@ function availableModels(): ReadonlyArray<{
   }));
 }
 
-const availableModes: ReadonlyArray<AcpSchema.SessionMode> = [
-  {
-    id: "ask",
-    name: "Ask",
-    description: "Request permission before making any changes",
-  },
-  {
-    id: "architect",
-    name: "Architect",
-    description: "Design and plan software systems without implementation",
-  },
-  {
-    id: "code",
-    name: "Code",
-    description: "Write and modify code with full tool access",
-  },
-];
+const availableModes: ReadonlyArray<AcpSchema.SessionMode> = useDevinModes
+  ? useOnlyDevinBypassMode
+    ? [{ id: "bypass", name: "Bypass Permissions", description: "Auto-approve all tool calls" }]
+    : [
+        { id: "accept-edits", name: "Code", description: "Write and edit code" },
+        { id: "ask", name: "Ask", description: "Answer questions without code changes" },
+        { id: "plan", name: "Plan", description: "Plan changes before implementing" },
+        { id: "bypass", name: "Bypass Permissions", description: "Auto-approve all tool calls" },
+        { id: "smart", name: "Smart", description: "Judge routine tool calls automatically" },
+      ]
+  : [
+      {
+        id: "ask",
+        name: "Ask",
+        description: "Request permission before making any changes",
+      },
+      {
+        id: "architect",
+        name: "Architect",
+        description: "Design and plan software systems without implementation",
+      },
+      {
+        id: "code",
+        name: "Code",
+        description: "Write and modify code with full tool access",
+      },
+    ];
 
 function modeState(): AcpSchema.SessionModeState {
   return {
@@ -310,11 +358,54 @@ const program = Effect.gen(function* () {
   yield* agent.handleAuthenticate(() => Effect.succeed({}));
 
   yield* agent.handleCreateSession(() =>
-    Effect.succeed({
-      sessionId,
-      modes: modeState(),
-      models: modelState(),
-      configOptions: configOptions(),
+    Effect.gen(function* () {
+      if (emitStartupElicitation) {
+        const elicitation = yield* agent.client.elicit({
+          mode: "form",
+          sessionId,
+          message: "Startup form must be cancelled.",
+          requestedSchema: {
+            type: "object",
+            properties: {
+              confirmed: {
+                type: "boolean",
+                title: "Confirmation",
+              },
+            },
+          },
+        });
+        if (elicitation.action.action !== "cancel") {
+          return yield* AcpError.AcpRequestError.internalError(
+            "Expected startup elicitation cancellation",
+          );
+        }
+      }
+      if (emitStartupPermission) {
+        const permission = yield* agent.client.requestPermission({
+          sessionId,
+          toolCall: {
+            toolCallId: "startup-tool-call",
+            title: "Startup permission",
+            kind: "execute",
+            status: "pending",
+          },
+          options: [
+            { optionId: "startup-allow", name: "Allow", kind: "allow_once" },
+            { optionId: "startup-reject", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        if (permission.outcome.outcome !== "cancelled") {
+          return yield* AcpError.AcpRequestError.internalError(
+            "Expected startup permission cancellation",
+          );
+        }
+      }
+      return {
+        sessionId,
+        modes: modeState(),
+        models: modelState(),
+        configOptions: configOptions(),
+      };
     }),
   );
 
@@ -449,6 +540,11 @@ const program = Effect.gen(function* () {
           });
         });
       }
+      const hangingPromptCancellation = hangingPromptCancellations.get(cancelledSessionId);
+      if (hangingPromptCancellation) {
+        hangingPromptCancellations.delete(cancelledSessionId);
+        yield* Deferred.succeed(hangingPromptCancellation, undefined);
+      }
     }),
   );
 
@@ -518,7 +614,36 @@ const program = Effect.gen(function* () {
         return yield* Effect.never;
       }
 
+      if (
+        settleHangingPromptOnCancel &&
+        (hangPromptForever || (hangFirstPromptForever && promptCount === 1))
+      ) {
+        const cancellation = yield* Deferred.make<void>();
+        hangingPromptCancellations.set(requestedSessionId, cancellation);
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "cancellable prompt ready" },
+          },
+        });
+        if (!cancelledSessions.delete(requestedSessionId)) {
+          yield* Deferred.await(cancellation);
+        }
+        hangingPromptCancellations.delete(requestedSessionId);
+        return { stopReason: "cancelled" };
+      }
+
       if (hangPromptForever || (hangFirstPromptForever && promptCount === 1)) {
+        if (emitPromptReadyBeforeHang) {
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "uncancellable prompt ready" },
+            },
+          });
+        }
         return yield* Effect.never;
       }
 
@@ -754,6 +879,64 @@ const program = Effect.gen(function* () {
         return { stopReason: "end_turn" };
       }
 
+      if (emitElicitation) {
+        const response = yield* agent.client.elicit({
+          mode: "form",
+          sessionId: requestedSessionId,
+          message: "Choose how Devin should continue.",
+          requestedSchema: {
+            type: "object",
+            title: "Devin question",
+            properties: {
+              scope: {
+                type: "string",
+                title: "Scope",
+                description: "Which scope should Devin use?",
+                oneOf: [
+                  { const: "workspace", title: "Workspace" },
+                  { const: "session", title: "Session" },
+                ],
+              },
+              checks: {
+                type: "array",
+                title: "Checks",
+                description: "Which checks should Devin run?",
+                items: {
+                  anyOf: [
+                    { const: "tests", title: "Tests" },
+                    { const: "lint", title: "Lint" },
+                  ],
+                },
+              },
+              confirmed: {
+                type: "boolean",
+                title: "Confirmation",
+                description: "Should Devin continue?",
+              },
+              confidence: {
+                type: "number",
+                title: "Confidence",
+                description: "What confidence threshold should Devin use?",
+              },
+            },
+            required: ["scope", "checks", "confirmed", "confidence"],
+          },
+        });
+        if (response.action.action === "accept") {
+          yield* agent.client.sessionUpdate({
+            sessionId: requestedSessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: {
+                type: "text",
+                text: `elicitation:${String(response.action.content?.scope ?? "")}`,
+              },
+            },
+          });
+        }
+        return { stopReason: "end_turn" };
+      }
+
       if (emitAskQuestion) {
         yield* agent.client.extRequest("cursor/ask_question", {
           toolCallId: "ask-question-tool-call-1",
@@ -864,6 +1047,28 @@ const program = Effect.gen(function* () {
           ],
         },
       });
+
+      if (emitDevinUpdates) {
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: "reasoning from mock Devin" },
+          },
+        });
+        yield* agent.client.sessionUpdate({
+          sessionId: requestedSessionId,
+          update: {
+            sessionUpdate: "usage_update",
+            used: 120,
+            size: 262000,
+            _meta: {
+              "cognition.ai/inputTokens": 100,
+              "cognition.ai/outputTokens": 20,
+            },
+          },
+        });
+      }
 
       yield* agent.client.sessionUpdate({
         sessionId: requestedSessionId,

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
-import { ProviderDriverKind, ProviderInstanceId, type ModelCapabilities } from "@t3tools/contracts";
+import {
+  DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ModelCapabilities,
+} from "@t3tools/contracts";
 
 import {
   buildProviderOptionSelectionsFromDescriptors,
@@ -12,6 +17,7 @@ import {
   getProviderOptionStringSelectionValue,
   normalizeCustomModelSlug,
   normalizeModelSlug,
+  resolveModelSlugForProvider,
 } from "./model.ts";
 
 const codexCaps: ModelCapabilities = createModelCapabilities({
@@ -153,5 +159,13 @@ describe("model slug normalization", () => {
 
     expect(normalizeModelSlug("opus", claude)).toBe("claude-opus-5");
     expect(normalizeCustomModelSlug(" opus ")).toBe("opus");
+  });
+
+  it("uses Devin's canonical default model without treating medium as an option", () => {
+    const devin = ProviderDriverKind.make("devin");
+
+    expect(resolveModelSlugForProvider(devin, null)).toBe("swe-1-7-medium");
+    expect(DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER[devin]).toBe("swe-1-7-medium");
+    expect(normalizeModelSlug(" swe-1-7-medium ", devin)).toBe("swe-1-7-medium");
   });
 });

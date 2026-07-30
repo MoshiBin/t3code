@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   formatProviderSkillDisplayName,
+  formatProviderSkillInvocation,
   formatProviderSkillInstallSource,
 } from "./providerSkillPresentation";
 
@@ -21,6 +22,18 @@ describe("formatProviderSkillDisplayName", () => {
         name: "review-follow-up",
       }),
     ).toBe("Review Follow Up");
+  });
+});
+
+describe("formatProviderSkillInvocation", () => {
+  it("uses dollar syntax by default", () => {
+    expect(formatProviderSkillInvocation({ name: "review-pr" })).toBe("$review-pr");
+  });
+
+  it("uses provider-native slash syntax when requested", () => {
+    expect(formatProviderSkillInvocation({ name: "review-pr", invocation: "slash" })).toBe(
+      "/review-pr",
+    );
   });
 });
 

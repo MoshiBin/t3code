@@ -257,6 +257,11 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
               <Text className="font-sans text-base leading-snug text-neutral-950 dark:text-neutral-50">
                 {question.question}
               </Text>
+              {question.multiSelect ? (
+                <Text className="font-sans text-sm text-neutral-500 dark:text-neutral-400">
+                  Select one or more options.
+                </Text>
+              ) : null}
               <View className="flex-row flex-wrap gap-2.5">
                 {question.options.map((option) => {
                   const selected = isPendingUserInputOptionSelected(draft, option.label);
@@ -298,7 +303,9 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
                 }
                 onFocus={() => props.onInputFocusChange?.(true)}
                 onBlur={() => props.onInputFocusChange?.(false)}
-                placeholder="Or type a custom answer"
+                placeholder={
+                  question.options.length > 0 ? "Or type a custom answer" : "Type your answer"
+                }
                 className="min-h-[54px] rounded-2xl border border-neutral-200 bg-white px-3.5 py-3 font-sans text-base text-neutral-950 dark:border-white/8 dark:bg-neutral-950/70 dark:text-neutral-50"
               />
             </View>

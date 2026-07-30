@@ -80,6 +80,13 @@ export interface AcpPermissionRequest {
   readonly toolCall?: AcpToolCallState;
 }
 
+export interface AcpTokenUsageUpdate {
+  readonly usedTokens: number;
+  readonly maxTokens?: number;
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+}
+
 export type AcpParsedSessionEvent =
   | {
       readonly _tag: "ModeChanged";
@@ -106,7 +113,13 @@ export type AcpParsedSessionEvent =
   | {
       readonly _tag: "ContentDelta";
       readonly itemId?: string;
+      readonly streamKind: "assistant_text" | "reasoning_text";
       readonly text: string;
+      readonly rawPayload: unknown;
+    }
+  | {
+      readonly _tag: "TokenUsageUpdated";
+      readonly usage: AcpTokenUsageUpdate;
       readonly rawPayload: unknown;
     };
 
@@ -198,6 +211,10 @@ function normalizePlanStepStatus(raw: unknown): "pending" | "inProgress" | "comp
     default:
       return "pending";
   }
+}
+
+function nonNegativeInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
 }
 
 function normalizeToolCallStatus(
@@ -568,10 +585,39 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       if (upd.content.type === "text" && upd.content.text.length > 0) {
         events.push({
           _tag: "ContentDelta",
+          streamKind: "assistant_text",
           text: upd.content.text,
           rawPayload: params,
         });
       }
+      break;
+    }
+    case "agent_thought_chunk": {
+      if (upd.content.type === "text" && upd.content.text.length > 0) {
+        events.push({
+          _tag: "ContentDelta",
+          streamKind: "reasoning_text",
+          text: upd.content.text,
+          rawPayload: params,
+        });
+      }
+      break;
+    }
+    case "usage_update": {
+      const meta = isRecord(upd._meta) ? upd._meta : undefined;
+      const maxTokens = nonNegativeInteger(upd.size);
+      const inputTokens = nonNegativeInteger(meta?.["cognition.ai/inputTokens"]);
+      const outputTokens = nonNegativeInteger(meta?.["cognition.ai/outputTokens"]);
+      events.push({
+        _tag: "TokenUsageUpdated",
+        usage: {
+          usedTokens: upd.used,
+          ...(maxTokens !== undefined && maxTokens > 0 ? { maxTokens } : {}),
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+        },
+        rawPayload: params,
+      });
       break;
     }
     default:

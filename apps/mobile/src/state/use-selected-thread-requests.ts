@@ -109,14 +109,20 @@ export function useSelectedThreadRequests() {
 
   const onSelectUserInputOption = useCallback(
     (requestId: ApprovalRequestId, question: UserInputQuestion, label: string) => {
-      if (!selectedThreadShell) {
+      if (!selectedThreadShell || activePendingUserInput?.requestId !== requestId) {
         return;
       }
 
+      const activeQuestion = activePendingUserInput.questions.find(
+        (candidate) => candidate.id === question.id,
+      );
+      if (!activeQuestion) {
+        return;
+      }
       const requestKey = scopedRequestKey(selectedThreadShell.environmentId, requestId);
-      setUserInputDraftOption(requestKey, question, label);
+      setUserInputDraftOption(requestKey, activeQuestion, label);
     },
-    [selectedThreadShell],
+    [activePendingUserInput, selectedThreadShell],
   );
 
   const onChangeUserInputCustomAnswer = useCallback(

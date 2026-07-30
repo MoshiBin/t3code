@@ -171,4 +171,38 @@ describe("mobile model options", () => {
     // Offline: nothing to validate against, selection passes through.
     expect(resolveDefaultableModelSelection(null, legacy)).toBe(legacy);
   });
+
+  it("labels a Devin instance and preserves its model as a distinct selection", () => {
+    const config = {
+      providers: [
+        {
+          instanceId: "devin",
+          driver: "devin",
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated" },
+          models: [
+            {
+              slug: "swe-1-7-medium",
+              name: "SWE 1.7 Medium",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        },
+      ],
+    } as unknown as ServerConfig;
+
+    expect(buildModelOptions(config, null)).toMatchObject([
+      {
+        label: "SWE 1.7 Medium",
+        providerLabel: "Devin",
+        providerDriver: "devin",
+        selection: {
+          instanceId: "devin",
+          model: "swe-1-7-medium",
+        },
+      },
+    ]);
+  });
 });

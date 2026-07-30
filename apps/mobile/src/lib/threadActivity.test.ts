@@ -14,6 +14,7 @@ import {
 import {
   buildPendingUserInputAnswers,
   buildThreadFeed,
+  derivePendingUserInputs,
   deriveThreadFeedPresentation,
   isPendingUserInputOptionSelected,
   setPendingUserInputCustomAnswer,
@@ -42,6 +43,14 @@ const multiSelectQuestion = {
     { label: "Listings", description: "Inventory" },
   ],
   multiSelect: true,
+} as const;
+
+const freeFormQuestion = {
+  id: "confidence",
+  header: "Confidence",
+  question: "What confidence threshold should Devin use?",
+  options: [],
+  multiSelect: false,
 } as const;
 
 describe("pending user input answers", () => {
@@ -110,6 +119,28 @@ describe("pending user input answers", () => {
         "  Orders  ",
       ),
     ).toBe(false);
+  });
+
+  it("keeps and answers free-form questions without predefined options", () => {
+    const draft = setPendingUserInputCustomAnswer(undefined, "0.75");
+    expect(buildPendingUserInputAnswers([freeFormQuestion], { confidence: draft })).toEqual({
+      confidence: "0.75",
+    });
+
+    const pending = derivePendingUserInputs([
+      makeActivity({
+        id: EventId.make("free-form-input"),
+        kind: "user-input.requested",
+        summary: "Confidence",
+        createdAt: "2026-04-01T00:00:00.000Z",
+        payload: {
+          requestId: "request-free-form",
+          questions: [freeFormQuestion],
+        },
+      }),
+    ]);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.questions).toEqual([freeFormQuestion]);
   });
 });
 

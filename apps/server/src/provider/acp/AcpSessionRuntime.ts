@@ -5,6 +5,7 @@ import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -49,6 +50,7 @@ export type AcpSessionRuntimeEvent = AcpParsedSessionEvent | AcpSessionEventStre
 
 const defaultSessionLoadTimeout = Duration.seconds(90);
 const defaultSessionLoadReplayIdleGap = Duration.seconds(2);
+const defaultPromptCancellationTimeout = Duration.seconds(10);
 
 export interface AcpSpawnInput {
   readonly command: string;
@@ -63,13 +65,30 @@ export interface AcpSessionRuntimeOptions {
   readonly resumeSessionId?: string;
   readonly sessionLoadTimeout?: Duration.Input;
   readonly sessionLoadReplayIdleGap?: Duration.Input;
+  /**
+   * Maximum time to wait for a cancelled native prompt RPC to settle before
+   * treating the ACP session as tainted. The owning adapter must stop the
+   * session when this effect fails.
+   */
+  readonly promptCancellationTimeout?: Duration.Input;
   readonly clientCapabilities?: EffectAcpSchema.InitializeRequest["clientCapabilities"];
   readonly clientInfo: {
     readonly name: string;
     readonly version: string;
   };
-  readonly authMethodId: string;
+  /**
+   * ACP authentication method to invoke after initialization. Omit when the
+   * provider reuses credentials from its own CLI session.
+   */
+  readonly authMethodId?: string;
   readonly mcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
+  /**
+   * Keeps the native prompt RPC alive when the caller fiber is interrupted so
+   * `cancelAndWait` can use its response as the cancellation quiescence
+   * boundary. Providers that do not opt in retain the existing eager
+   * interruption behavior.
+   */
+  readonly preservePromptRpcOnCallerInterrupt?: boolean;
   readonly requestLogger?: (event: AcpSessionRequestLogEvent) => Effect.Effect<void, never>;
   readonly protocolLogging?: {
     readonly logIncoming?: boolean;
@@ -175,7 +194,8 @@ export class AcpSessionRuntime extends Context.Service<
      */
     readonly handleExtNotification: EffectAcpClient.AcpClient["Service"]["handleExtNotification"];
     /**
-     * Initializes the ACP connection, authenticates, and loads, resumes, or creates the session.
+     * Initializes the ACP connection, optionally authenticates, and loads, resumes, or creates
+     * the session.
      * Concurrent calls share the same in-flight startup and a failed startup may be retried.
      */
     readonly start: () => Effect.Effect<AcpSessionRuntimeStartResult, EffectAcpErrors.AcpError>;
@@ -193,12 +213,22 @@ export class AcpSessionRuntime extends Context.Service<
      */
     readonly prompt: (
       payload: Omit<EffectAcpSchema.PromptRequest, "sessionId">,
+      options?: {
+        /** Completed after the native prompt fiber is published for cancellation. */
+        readonly submitted?: Deferred.Deferred<void>;
+      },
     ) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
     /**
      * Sends a real ACP `session/cancel` notification for the active session.
      * @see https://agentclientprotocol.com/protocol/schema#session/cancel
      */
     readonly cancel: Effect.Effect<void, EffectAcpErrors.AcpError>;
+    /**
+     * Sends `session/cancel`, then waits for the active native prompt RPC to
+     * settle. This gives adapters a protocol-backed quiescence boundary before
+     * they route notifications to a subsequent turn.
+     */
+    readonly cancelAndWait: Effect.Effect<void, EffectAcpErrors.AcpError>;
     /**
      * Selects the active mode through the negotiated `mode` configuration option.
      * This is a no-op when the requested mode is already active.
@@ -266,6 +296,23 @@ interface EnsureActiveAssistantSegmentResult {
   readonly startedEvent?: Extract<AcpParsedSessionEvent, { readonly _tag: "AssistantItemStarted" }>;
 }
 
+interface AcpActivePrompt {
+  readonly fiber: Fiber.Fiber<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
+  readonly cancellationCompletion: Option.Option<Deferred.Deferred<void, EffectAcpErrors.AcpError>>;
+}
+
+type AcpPromptCancellationClaim =
+  | { readonly _tag: "None" }
+  | {
+      readonly _tag: "Owner";
+      readonly activePrompt: AcpActivePrompt;
+      readonly completion: Deferred.Deferred<void, EffectAcpErrors.AcpError>;
+    }
+  | {
+      readonly _tag: "Wait";
+      readonly completion: Deferred.Deferred<void, EffectAcpErrors.AcpError>;
+    };
+
 export const make = (
   options: AcpSessionRuntimeOptions,
 ): Effect.Effect<
@@ -293,9 +340,7 @@ export const make = (
     const configOptionsRef = yield* Ref.make(sessionConfigOptionsFromSetup(undefined));
     const startStateRef = yield* Ref.make<AcpStartState>({ _tag: "NotStarted" });
     const promptSerializationSemaphore = yield* Semaphore.make(1);
-    const activePromptFiberRef = yield* Ref.make<
-      Option.Option<Fiber.Fiber<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>>
-    >(Option.none());
+    const activePromptRef = yield* Ref.make<Option.Option<AcpActivePrompt>>(Option.none());
     const sessionLoadGateRef = yield* Ref.make<Option.Option<SessionLoadGate>>(Option.none());
 
     const logRequest = (event: AcpSessionRequestLogEvent) =>
@@ -541,15 +586,17 @@ export const make = (
         acp.agent.initialize(initializePayload),
       );
 
-      const authenticatePayload = {
-        methodId: options.authMethodId,
-      } satisfies EffectAcpSchema.AuthenticateRequest;
+      if (options.authMethodId) {
+        const authenticatePayload = {
+          methodId: options.authMethodId,
+        } satisfies EffectAcpSchema.AuthenticateRequest;
 
-      yield* runLoggedRequest(
-        "authenticate",
-        authenticatePayload,
-        acp.agent.authenticate(authenticatePayload),
-      );
+        yield* runLoggedRequest(
+          "authenticate",
+          authenticatePayload,
+          acp.agent.authenticate(authenticatePayload),
+        );
+      }
 
       let sessionId: string;
       let sessionSetupResult:
@@ -688,6 +735,114 @@ export const make = (
       return yield* effect;
     });
 
+    const clearActivePrompt = (
+      promptRpcFiber: Fiber.Fiber<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>,
+    ) =>
+      Ref.update(activePromptRef, (current) =>
+        Option.isSome(current) && current.value.fiber === promptRpcFiber ? Option.none() : current,
+      );
+
+    const awaitRetainedPrompt = Effect.gen(function* () {
+      const activePrompt = yield* Ref.get(activePromptRef);
+      if (Option.isNone(activePrompt)) {
+        return;
+      }
+      if (Option.isSome(activePrompt.value.cancellationCompletion)) {
+        yield* Deferred.await(activePrompt.value.cancellationCompletion.value);
+      } else {
+        yield* Fiber.await(activePrompt.value.fiber);
+      }
+      yield* clearActivePrompt(activePrompt.value.fiber);
+    });
+
+    const promptCancellationTimeout = Duration.fromInputUnsafe(
+      options.promptCancellationTimeout ?? defaultPromptCancellationTimeout,
+    );
+
+    const cancelAndWait: Effect.Effect<void, EffectAcpErrors.AcpError> = Effect.uninterruptibleMask(
+      (restore) =>
+        getStartedState.pipe(
+          Effect.flatMap((started) =>
+            Effect.gen(function* () {
+              const ownerCompletion = yield* Deferred.make<void, EffectAcpErrors.AcpError>();
+              const claim = yield* Ref.modify(
+                activePromptRef,
+                (
+                  current,
+                ): readonly [AcpPromptCancellationClaim, Option.Option<AcpActivePrompt>] => {
+                  if (Option.isNone(current)) {
+                    return [{ _tag: "None" }, current];
+                  }
+                  if (Option.isSome(current.value.cancellationCompletion)) {
+                    return [
+                      {
+                        _tag: "Wait",
+                        completion: current.value.cancellationCompletion.value,
+                      },
+                      current,
+                    ];
+                  }
+                  return [
+                    {
+                      _tag: "Owner",
+                      activePrompt: current.value,
+                      completion: ownerCompletion,
+                    },
+                    Option.some({
+                      ...current.value,
+                      cancellationCompletion: Option.some(ownerCompletion),
+                    }),
+                  ];
+                },
+              );
+
+              if (claim._tag === "None") {
+                return;
+              }
+              if (claim._tag === "Wait") {
+                return yield* restore(Deferred.await(claim.completion));
+              }
+
+              const promptSettled = yield* Deferred.make<void, EffectAcpErrors.AcpError>();
+              yield* acp.agent.cancel({ sessionId: started.sessionId }).pipe(
+                Effect.andThen(Fiber.await(claim.activePrompt.fiber)),
+                Effect.andThen(Deferred.succeed(promptSettled, undefined)),
+                Effect.catchCause((cause) =>
+                  Deferred.failCause(promptSettled, cause).pipe(Effect.asVoid),
+                ),
+                Effect.interruptible,
+                Effect.forkIn(runtimeScope),
+              );
+              yield* Effect.sleep(promptCancellationTimeout).pipe(
+                Effect.andThen(
+                  Deferred.fail(
+                    promptSettled,
+                    new EffectAcpErrors.AcpTransportError({
+                      detail: `Timed out waiting ${Duration.format(promptCancellationTimeout)} for the cancelled ACP prompt to settle.`,
+                      cause: undefined,
+                    }),
+                  ),
+                ),
+                Effect.ignore,
+                Effect.interruptible,
+                Effect.forkIn(runtimeScope),
+              );
+              const promptSettlementExit = yield* Deferred.await(promptSettled).pipe(Effect.exit);
+              if (Exit.isFailure(promptSettlementExit)) {
+                yield* Deferred.failCause(claim.completion, promptSettlementExit.cause);
+                return yield* Effect.failCause(promptSettlementExit.cause);
+              }
+              yield* closeActiveAssistantSegment({
+                queue: eventQueue,
+                assistantSegmentRef,
+              });
+              yield* Deferred.succeed(claim.completion, undefined);
+              yield* clearActivePrompt(claim.activePrompt.fiber);
+            }),
+          ),
+        ),
+    );
+
     return {
       handleRequestPermission: acp.handleRequestPermission,
       handleElicitation: acp.handleElicitation,
@@ -716,54 +871,70 @@ export const make = (
       }),
       getModeState: Ref.get(modeStateRef),
       getConfigOptions: Ref.get(configOptionsRef),
-      prompt: (payload) =>
+      prompt: (payload, promptOptions) =>
         promptSerializationSemaphore.withPermit(
-          Effect.gen(function* () {
-            const started = yield* getStartedState;
-            yield* closeActiveAssistantSegment({
-              queue: eventQueue,
-              assistantSegmentRef,
-            });
-            const requestPayload = {
-              sessionId: started.sessionId,
-              ...payload,
-            } satisfies EffectAcpSchema.PromptRequest;
-            const cancelledResponse = {
-              stopReason: "cancelled",
-            } satisfies EffectAcpSchema.PromptResponse;
-            const promptRpcFiber = yield* runLoggedRequest(
-              "session/prompt",
-              requestPayload,
-              acp.agent.prompt(requestPayload),
-            ).pipe(Effect.forkIn(runtimeScope));
-            yield* Ref.set(activePromptFiberRef, Option.some(promptRpcFiber));
-            return yield* Fiber.join(promptRpcFiber).pipe(
-              Effect.catchCause((cause) =>
-                Cause.hasInterruptsOnly(cause)
-                  ? Effect.succeed(cancelledResponse)
-                  : Effect.failCause(cause),
-              ),
-              Effect.ensuring(
-                Effect.gen(function* () {
-                  yield* Fiber.interrupt(promptRpcFiber).pipe(Effect.ignore);
-                  yield* Ref.set(activePromptFiberRef, Option.none());
+          Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              yield* restore(awaitRetainedPrompt);
+              const started = yield* getStartedState;
+              yield* closeActiveAssistantSegment({
+                queue: eventQueue,
+                assistantSegmentRef,
+              });
+              const requestPayload = {
+                sessionId: started.sessionId,
+                ...payload,
+              } satisfies EffectAcpSchema.PromptRequest;
+              const cancelledResponse = {
+                stopReason: "cancelled",
+              } satisfies EffectAcpSchema.PromptResponse;
+              const promptRpcFiber = yield* runLoggedRequest(
+                "session/prompt",
+                requestPayload,
+                acp.agent.prompt(requestPayload),
+              ).pipe(Effect.forkIn(runtimeScope));
+              yield* Ref.set(
+                activePromptRef,
+                Option.some({
+                  fiber: promptRpcFiber,
+                  cancellationCompletion: Option.none(),
                 }),
-              ),
-              Effect.tap(() =>
-                closeActiveAssistantSegment({
-                  queue: eventQueue,
-                  assistantSegmentRef,
-                }),
-              ),
-            );
-          }),
+              );
+              if (promptOptions?.submitted) {
+                yield* Deferred.succeed(promptOptions.submitted, undefined);
+              }
+              return yield* restore(Fiber.join(promptRpcFiber)).pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.succeed(cancelledResponse)
+                    : Effect.failCause(cause),
+                ),
+                Effect.onExit((exit) =>
+                  options.preservePromptRpcOnCallerInterrupt &&
+                  Exit.isFailure(exit) &&
+                  Cause.hasInterrupts(exit.cause)
+                    ? Effect.void
+                    : Fiber.interrupt(promptRpcFiber).pipe(
+                        Effect.ignore,
+                        Effect.andThen(clearActivePrompt(promptRpcFiber)),
+                      ),
+                ),
+                Effect.tap(() =>
+                  closeActiveAssistantSegment({
+                    queue: eventQueue,
+                    assistantSegmentRef,
+                  }),
+                ),
+              );
+            }),
+          ),
         ),
       cancel: getStartedState.pipe(
         Effect.flatMap((started) =>
           Effect.gen(function* () {
-            const activePromptFiber = yield* Ref.get(activePromptFiberRef);
-            if (Option.isSome(activePromptFiber)) {
-              yield* Fiber.interrupt(activePromptFiber.value).pipe(Effect.ignore);
+            const activePrompt = yield* Ref.get(activePromptRef);
+            if (Option.isSome(activePrompt)) {
+              yield* Fiber.interrupt(activePrompt.value.fiber).pipe(Effect.ignore);
             }
             yield* acp.agent
               .cancel({ sessionId: started.sessionId })
@@ -771,6 +942,7 @@ export const make = (
           }),
         ),
       ),
+      cancelAndWait,
       setMode: (modeId) =>
         Ref.get(modeStateRef).pipe(
           Effect.flatMap((modeState) => {
